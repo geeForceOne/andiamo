@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.1 - 2026-12-05
+
+### Fixed
+
+- The card and the panel kept showing old data after a Home Assistant restart until the page was reloaded, which mostly hit wall panels that stay open. The browser reconnects before Andiamo has finished starting, and that first attempt failed silently. They now connect again on their own once Andiamo is ready, and say "Waiting for Andiamo…" until then.
+
 ## 1.5.0 - 2026-11-28
 
 ### New

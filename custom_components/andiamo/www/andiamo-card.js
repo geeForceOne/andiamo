@@ -18,6 +18,7 @@
 const T = {
   start: "Start", stop: "Stop", next: "Next", nextHint: "Skip to the next departure", checkHint: "Drive time and traffic right now", arriveBy: "Arrive by", leaveAt: "Leave at {0}", inMin: "in {0}",
   running: "Running", noRoutes: "No routes. Add them on the Andiamo page.", delay: "+{0} min", early: "{0} min early",
+  waiting: "Waiting for Andiamo…",
   badTime: "Enter a time like {0}.", badDate: "Enter a date like {0}.", date: "Date",
   leaveIn: "leave in {0}", leaveNow: "leave now", tooLate: "too late", cancelled: "cancelled", walk: "{0} min walk",
   noDepartures: "No departures soon.",
@@ -141,7 +142,45 @@ const etaText = (trip, t) => (trip ? t("eta", clock(new Date(Date.now() + trip.t
 // Minutes a car route plans on top of the drive time: its own, else the setting.
 const reserveOf = (route, settings) => route.reserve_minutes ?? settings?.car_reserve_minutes ?? 0;
 
-const DEFAULTS = { view: "routes", show_date: true, departures: 5, refresh: 60, car_refresh: 300, show_late: false, show_start: true };
+// HA's websocket library renews subscriptions after a reconnect, but drops one for good when renewing
+// it fails. That happens after an HA restart: the browser is back before Andiamo is set up. So renew
+// on every reconnect here, and retry every few seconds until Andiamo answers. onStatus gets the error
+// while it waits and null once data flows. Returns the function that ends the subscription.
+const RETRY_MS = 5000;
+const subscribeLive = (conn, msg, onData, onStatus) => {
+  let sub = null;
+  let timer = null;
+  const drop = () => {
+    if (sub) sub.then((unsub) => unsub()).catch(() => {});
+    sub = null;
+  };
+  const open = () => {
+    clearTimeout(timer);
+    drop();
+    // Offline, a message would never be answered; "ready" calls this again on reconnect.
+    if (!conn.connected) return;
+    const mine = conn.subscribeMessage(onData, msg, { resubscribe: false });
+    sub = mine;
+    mine.then(
+      () => sub === mine && onStatus(null),
+      (err) => {
+        if (sub !== mine) return;
+        sub = null;
+        onStatus(err);
+        timer = setTimeout(open, RETRY_MS);
+      },
+    );
+  };
+  conn.addEventListener("ready", open);
+  open();
+  return () => {
+    conn.removeEventListener("ready", open);
+    clearTimeout(timer);
+    drop();
+  };
+};
+
+const DEFAULTS = { view:"routes", show_date: true, departures: 5, refresh: 60, car_refresh: 300, show_late: false, show_start: true };
 
 class AndiamoCard extends HTMLElement {
   constructor() {
@@ -200,17 +239,24 @@ class AndiamoCard extends HTMLElement {
 
   disconnectedCallback() {
     clearInterval(this._tick);
-    if (this._unsub) this._unsub.then((u) => u());
+    if (this._unsub) this._unsub();
     this._unsub = null;
     this._stopTimetable();
   }
 
   _subscribe() {
-    this._unsub = this._hass.connection.subscribeMessage(
-      (data) => { this._data = data; this._syncTimetable(); this._render(); },
+    this._unsub = subscribeLive(
+      this._hass.connection,
       { type: "andiamo/subscribe" },
+      (data) => { this._data = data; this._syncTimetable(); this._render(); },
+      (err) => this._setWaiting("routes", err),
     );
-    this._unsub.catch((err) => { this._error = err.message; this._render(); });
+  }
+
+  // Which subscriptions wait for Andiamo; while any does, the card says so above its last data.
+  _setWaiting(which, err) {
+    this._waiting = { ...this._waiting, [which]: !!err };
+    this._render();
   }
 
   // The departure boards come from their own subscription, open only while the card shows them.
@@ -232,17 +278,19 @@ class AndiamoCard extends HTMLElement {
     this._stopTimetable();
     this._ttKey = key;
     this._boards = null;
-    this._ttUnsub = this._hass.connection.subscribeMessage(
-      (data) => { this._boards = data.boards; this._render(); },
+    this._ttUnsub = subscribeLive(
+      this._hass.connection,
       msg,
+      (data) => { this._boards = data.boards; this._render(); },
+      (err) => this._setWaiting("boards", err),
     );
-    this._ttUnsub.catch((err) => { this._error = err.message; this._render(); });
   }
 
   _stopTimetable() {
-    if (this._ttUnsub) this._ttUnsub.then((u) => u()).catch(() => {});
+    if (this._ttUnsub) this._ttUnsub();
     this._ttUnsub = null;
     this._ttKey = null;
+    if (this._waiting?.boards) this._waiting = { ...this._waiting, boards: false };
   }
 
   _t(key, ...args) {
@@ -302,12 +350,15 @@ class AndiamoCard extends HTMLElement {
     const routes = this._routes();
     const title = this._config.title ? `<h1>${esc(this._config.title)}</h1>` : "";
     let body;
-    if (this._error && !this._data) body = `<p class="muted">${esc(this._error)}</p>`;
+    const waiting = this._waiting && Object.values(this._waiting).some(Boolean);
+    if (waiting && !this._data) body = `<p class="muted">${this._t("waiting")}</p>`;
+    else if (this._error && !this._data) body = `<p class="muted">${esc(this._error)}</p>`;
     else if (!routes) body = `<p class="muted">…</p>`;
     else if (!routes.length) body = `<p class="muted">${this._t("noRoutes")}</p>`;
     else if (this._timetable) body = this._boards ? this._boards.map((b) => this._board(b)).join("") : `<p class="muted">…</p>`;
     else body = routes.map((r) => this._row(r)).join("");
     this.shadowRoot.innerHTML = `<style>${STYLE}</style><ha-card>${title}<div class="content">
+      ${waiting && this._data ? `<p class="muted">${this._t("waiting")}</p>` : ""}
       ${this._error && this._data ? `<div class="error">${esc(this._error)}</div>` : ""}${body}</div></ha-card>`;
     if (active) this.shadowRoot.querySelector(`[data-time="${active}"]`)?.focus();
   }

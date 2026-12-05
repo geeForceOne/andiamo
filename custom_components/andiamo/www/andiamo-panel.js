@@ -9,6 +9,7 @@ const T = {
   lines: "Lines", pickLine: "Pick a line", loadingLines: "Loading lines…", noLines: "No departures found from this station.",
   walk: "Walk (min)", save: "Save", cancel: "Cancel", delete: "Delete", edit: "Edit",
   start: "Start", stop: "Stop", next: "Next", nextHint: "Skip to the next departure", checkHint: "Drive time and traffic right now", arriveBy: "Arrive by", leaveAt: "Leave at {0}", inMin: "in {0}",
+  waiting: "Waiting for Andiamo…",
   search: "Search", searchStop: "Search a stop…", searchAddress: "Search an address…",
   latitude: "Latitude", longitude: "Longitude", useHome: "Use HA home",
   tts: "Text-to-speech", language: "Announcement language", none: "None", min: "min",
@@ -181,6 +182,44 @@ const etaText = (trip, t) => (trip ? t("eta", clock(new Date(Date.now() + trip.t
 // Minutes a car route plans on top of the drive time: its own, else the setting.
 const reserveOf = (route, settings) => route.reserve_minutes ?? settings?.car_reserve_minutes ?? 0;
 
+// HA's websocket library renews subscriptions after a reconnect, but drops one for good when renewing
+// it fails. That happens after an HA restart: the browser is back before Andiamo is set up. So renew
+// on every reconnect here, and retry every few seconds until Andiamo answers. onStatus gets the error
+// while it waits and null once data flows. Returns the function that ends the subscription.
+const RETRY_MS = 5000;
+const subscribeLive = (conn, msg, onData, onStatus) => {
+  let sub = null;
+  let timer = null;
+  const drop = () => {
+    if (sub) sub.then((unsub) => unsub()).catch(() => {});
+    sub = null;
+  };
+  const open = () => {
+    clearTimeout(timer);
+    drop();
+    // Offline, a message would never be answered; "ready" calls this again on reconnect.
+    if (!conn.connected) return;
+    const mine = conn.subscribeMessage(onData, msg, { resubscribe: false });
+    sub = mine;
+    mine.then(
+      () => sub === mine && onStatus(null),
+      (err) => {
+        if (sub !== mine) return;
+        sub = null;
+        onStatus(err);
+        timer = setTimeout(open, RETRY_MS);
+      },
+    );
+  };
+  conn.addEventListener("ready", open);
+  open();
+  return () => {
+    conn.removeEventListener("ready", open);
+    clearTimeout(timer);
+    drop();
+  };
+};
+
 class AndiamoPanel extends HTMLElement {
   constructor() {
     super();
@@ -223,16 +262,17 @@ class AndiamoPanel extends HTMLElement {
 
   disconnectedCallback() {
     clearInterval(this._tick);
-    if (this._unsub) this._unsub.then((u) => u());
+    if (this._unsub) this._unsub();
     this._unsub = null;
   }
 
   _subscribe() {
-    this._unsub = this._hass.connection.subscribeMessage(
-      (data) => { this._data = data; this._render(); },
+    this._unsub = subscribeLive(
+      this._hass.connection,
       { type: "andiamo/subscribe" },
+      (data) => { this._data = data; this._render(); },
+      (err) => { this._waiting = !!err; this._render(); },
     );
-    this._unsub.catch((err) => { this._error = err.message; this._render(); });
   }
 
   _t(key, ...args) {
@@ -551,7 +591,7 @@ class AndiamoPanel extends HTMLElement {
   }
 
   _loading() {
-    return `<div class="page"><p>${esc(this._error || "…")}</p></div>`;
+    return `<div class="page"><p>${this._waiting ? this._t("waiting") : esc(this._error || "…")}</p></div>`;
   }
 
   _page() {
@@ -563,6 +603,7 @@ class AndiamoPanel extends HTMLElement {
       <div class="page">
         <header><h1>Andiamo</h1><nav>${tabs}</nav></header>
         ${this._usage()}
+        ${this._waiting ? `<p class="muted">${this._t("waiting")}</p>` : ""}
         ${this._error ? `<div class="error">${esc(this._error)}</div>` : ""}
         ${this._warnings()}
         ${body}
